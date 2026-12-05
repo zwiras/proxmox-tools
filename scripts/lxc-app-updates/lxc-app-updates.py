@@ -24,7 +24,7 @@ NODE = socket.gethostname().split(".")[0]
 REPOSITORY = "community-scripts/ProxmoxVE"
 UPSTREAM_PATH = "tools/pve/update-apps.sh"
 COMMITS_URL = f"https://api.github.com/repos/{REPOSITORY}/commits?sha=main&path={UPSTREAM_PATH}&per_page=1"
-REMINDER_SECONDS = 7 * 24 * 60 * 60
+REPORT_PART_LIMIT = 1600
 INVENTORY_CHECKS = {
     '''containers=$(pct list | tail -n +2 | awk '{print $0 " " $4}')''':
         '''inventory=$(pct list) || { echo "[ERROR] Failed to list LXC containers" >&2; exit 1; }
@@ -155,18 +155,25 @@ def version_key(value):
     return parts + (0,) * (4 - len(parts))
 
 
-def parse_updates(output, scan_error=None):
-    updates = []
+def format_scan_report(output, scan_error=None):
+    available = 0
     errors = [scan_error] if scan_error else []
     skipped = 0
-    for line in ANSI.sub("", output).splitlines():
-        line = line.strip()
+    lines = output.splitlines()
+    completed_lines = lines[:-1] if scan_error and not output.endswith("\n") else lines
+    for index, raw_line in enumerate(completed_lines):
+        line = raw_line.strip()
         match = UPDATE.fullmatch(line)
         if match:
             vmid, app, current, latest = match.groups()
             try:
-                if version_key(latest) > version_key(current):
-                    updates.append((f"{vmid}/{app}", latest, f"LXC {vmid} {app}: {current} → {latest}"))
+                installed_version, latest_version = version_key(current), version_key(latest)
+                if latest_version > installed_version:
+                    available += 1
+                elif latest_version < installed_version:
+                    lines[index] = raw_line.replace("update available", "installed version is newer", 1)
+                else:
+                    lines[index] = raw_line.replace("update available", "versions are equivalent", 1)
             except ValueError as error:
                 errors.append(f"LXC {vmid} {app}: {error} ({current} → {latest})")
         elif line.startswith("[ERROR]"):
@@ -175,8 +182,11 @@ def parse_updates(output, scan_error=None):
             skipped += 1
         elif line.startswith("[DRY-RUN]") and "): up to date (" not in line:
             errors.append(line)
-    print(f"Found {len(updates)} available updates, skipped {skipped}, and encountered {len(errors)} errors.")
-    return updates, errors
+    summary = f"Available updates: {available}. Skipped: {skipped}. Errors: {len(errors)}."
+    reported_lines = {line.strip() for line in lines}
+    details = [error for error in errors if error not in reported_lines]
+    report = "\n".join(part for part in ("\n".join(lines).rstrip(), summary, *details) if part)
+    return report, errors
 
 
 def scan():
@@ -204,19 +214,16 @@ def scan():
             output = result.stdout
             status = result.returncode
     output = ANSI.sub("", output)
-    print(output, end="" if output.endswith("\n") else "\n")
     no_selection = ("No LXC containers available!", "No containers matched the selection criteria")
     if status == 234 and any(message in output for message in no_selection):
-        return parse_updates(output)
-    if status is None:
+        scan_error = None
+    elif status is None:
         scan_error = "update-apps.sh timed out before it completed the check"
     elif status or "Dry-run complete." not in output.splitlines():
         scan_error = f"update-apps.sh did not complete its check (exit status {status})"
     else:
         scan_error = None
-    if scan_error and not output.endswith("\n"):
-        output = output.rpartition("\n")[0]
-    return parse_updates(output, scan_error)
+    return format_scan_report(output, scan_error)
 
 
 def sync_notification_targets():
@@ -264,6 +271,22 @@ def notify(message):
     print(f"Proxmox notification targets: {', '.join(targets)}")
 
 
+def send_report(report):
+    parts = []
+    while report:
+        # Leave space for the title and code fences in Discord webhook bodies.
+        prefix = report[:REPORT_PART_LIMIT].encode("utf-16-le")[:2 * REPORT_PART_LIMIT].decode("utf-16-le", errors="ignore")
+        end = len(prefix)
+        if end < len(report):
+            end = prefix.rfind("\n") + 1 or end
+        parts.append(report[:end])
+        report = report[end:]
+    for index, part in enumerate(parts, start=1):
+        if len(parts) > 1:
+            part = f"LXC report ({index}/{len(parts)})\n{part}"
+        notify(part)
+
+
 @contextmanager
 def locked_state():
     import fcntl
@@ -274,7 +297,7 @@ def locked_state():
         yield read_json(STATE, {})
 
 
-def send_updates(updates, state, *, weekly=False):
+def send_upstream_updates(updates, state):
     header = f"LXC application check | {NODE}"
     now = int(time())
     pending = []
@@ -285,11 +308,7 @@ def send_updates(updates, state, *, weekly=False):
             pending.append(row)
             continue
         submitted_at = previous.get("submitted_at", 0)
-        if weekly:
-            reminder_due = date.fromtimestamp(now).isocalendar()[:2] > date.fromtimestamp(submitted_at).isocalendar()[:2]
-        else:
-            reminder_due = now - submitted_at >= REMINDER_SECONDS
-        if reminder_due:
+        if date.fromtimestamp(now).isocalendar()[:2] > date.fromtimestamp(submitted_at).isocalendar()[:2]:
             pending.append(row)
     if not pending:
         sync_notification_targets()
@@ -311,7 +330,7 @@ def send_updates(updates, state, *, weekly=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--notify", action="store_true", help="check for updates and submit alerts to Proxmox")
+    modes.add_argument("--notify", action="store_true", help="check for updates and send the full report through Proxmox")
     modes.add_argument("--test-notification", action="store_true", help="send a test notification using the alert event type")
     modes.add_argument("--check-upstream", action="store_true", help="report a new update-apps.sh revision for review")
     modes.add_argument("--approve-upstream", metavar="SHA", help="approve a reviewed commit of update-apps.sh")
@@ -324,15 +343,14 @@ def main():
             approve_upstream(args.approve_upstream)
     elif args.check_upstream:
         with locked_state() as state:
-            send_updates(upstream_updates(), state, weekly=True)
+            send_upstream_updates(upstream_updates(), state)
     else:
         with locked_state() as state:
-            updates, errors = scan()
+            report, errors = scan()
+            print(report)
             if args.notify:
-                send_updates(updates, state)
+                send_report(report)
         if errors:
-            for error in errors:
-                print(error, file=sys.stderr)
             sys.exit(2)
 
 

@@ -32,7 +32,11 @@ The script reads all enabled targets from `Datacenter → Notifications → Noti
 /usr/local/sbin/lxc-app-updates --test-notification
 ```
 
-If the message does not arrive at a destination, use the `Test` button next to that target in the Proxmox UI. If the target's test works, check the `lxc-app-updates` matcher, both templates, and the Proxmox system journal.
+If the message does not arrive at a destination, use the `Test` button next to that target in the Proxmox UI. If the target's test works, check the `lxc-app-updates` matcher, both templates, and the Proxmox system journal. For a Discord webhook that shows only the title, set its `Content-Type` header to `application/json` and use a body that includes the rendered message.
+
+```json
+{"content":"{{ escape title }}\n```\n{{ escape message }}\n```","allowed_mentions":{"parse":[]}}
+```
 
 ## 3. Approve the first revision and enable cron
 
@@ -58,6 +62,6 @@ cat /etc/cron.d/lxc-app-updates
 journalctl -t lxc-app-updates -n 50 --no-pager
 ```
 
-If the scan fails or times out, the script submits alerts for any complete results it collected and exits with status `2`. It compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`. It logs unsupported formats as errors for the affected containers.
+The daily notification contains the same report as the terminal, including available updates, up-to-date containers, skipped checks, and errors. Reports are sent even when no updates are available. Long reports are split into numbered messages. If the scan fails or times out after starting, the report includes the results it collected and the script exits with status `2`. The summary compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`.
 
-Proxmox accepts notification requests without confirming delivery to each destination. The script repeats application alerts after seven days while an update is still available. It reminds you about unapproved upstream revisions once per calendar week in the host time zone. The notification state and the approved script copy are stored in `/var/lib/lxc-app-updates`.
+Proxmox accepts notification requests without confirming delivery to each destination. The script reminds you about unapproved upstream revisions once per calendar week in the host time zone. The notification state and the approved script copy are stored in `/var/lib/lxc-app-updates`.
