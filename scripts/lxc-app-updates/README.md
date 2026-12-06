@@ -2,7 +2,24 @@
 
 Run the script as `root` on a Proxmox VE node. The daily job runs a local copy of an approved [update-apps.sh commit](https://github.com/community-scripts/ProxmoxVE/blob/main/tools/pve/update-apps.sh) in dry-run mode for running LXC containers. The copy retains the check logic and skips the Community Scripts startup downloads. During the check, it fetches application and release metadata. Each Monday, a separate job checks for changes to `update-apps.sh` on GitHub and sends a review link to your enabled notification targets when a newer revision is available.
 
-Application coverage depends on the Community Scripts dry-run implementation. Requirements include Python 3, access to GitHub, cron, and at least one enabled Proxmox notification target.
+The base scan uses the Community Scripts dry-run implementation. Requirements include Python 3, access to GitHub, cron, and at least one enabled Proxmox notification target.
+
+### Additional application checks
+
+When Community Scripts skips version detection for a supported application, a module in [`lxc_checks/`](lxc_checks/) checks it instead. Modules run on the Proxmox node and use `pct exec` to read local data or query a registry with the LXC's Docker CLI. Application release checks query GitHub. Package checks refresh repository indexes and simulate upgrades. Image checks read registry manifests without pulling image layers. The checks use Proxmox and the software already installed inside each container.
+
+| Application | Components checked |
+| --- | --- |
+| WireGuard | APT or APK packages and WGDashboard releases when WGDashboard is installed. |
+| Docker | APT or APK packages and the registry tags of running containers. |
+| NPMplus | Alpine Docker packages and the NPMplus service image from the Compose configuration loaded in `/opt`, including overrides. |
+| AdGuard Home | The installed binary and the latest stable GitHub release. |
+| OpenProject | A simulation of the Community Scripts update command for the installed `openproject` package. |
+| Jellyfin | Installed Jellyfin and Jellyfin FFmpeg packages from APT. Intel dependencies distributed separately on GitHub are outside this check. |
+
+To add a check, place a module in `lxc_checks/` and register its Community Scripts slug in `lxc_checks/__init__.py`. Install the entire tool directory when upgrading so the entry point has access to its modules.
+
+Docker image checks query the registry with the configured Docker credentials and an empty local manifest cache. They require a registry manifest for the running image's platform. With Docker's containerd image store, the check skips an image if Docker cannot expose the running container's manifest digest.
 
 ## 1. Install the files
 
@@ -65,6 +82,6 @@ cat /etc/cron.d/lxc-app-updates
 journalctl -t lxc-app-updates -n 50 --no-pager
 ```
 
-The daily notification includes available updates, up-to-date containers, skipped checks, errors, and totals. The upstream banner and `[INFO]` lines appear only in terminal output and logs. Reports are sent even when no updates are available. Long reports are split into numbered messages. If the scan fails or times out after starting, the report includes the results it collected and the script exits with status `2`. The summary compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`.
+The daily notification includes available updates, up-to-date containers, skipped checks, errors, and totals. The upstream banner and `[INFO]` lines appear only in terminal output and logs. Reports are sent even when no updates are available. Long reports are split into numbered messages and submitted together after refreshing the notification targets. The daily scan stops at 27 minutes, and all report parts share the remaining time before the cron limit. If the scan fails or times out after starting, the report includes the results produced up to that point and the script exits with status `2` after submitting the report. The summary compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`.
 
 Proxmox accepts notification requests without confirming delivery to each destination. The script reminds you about unapproved upstream revisions once per calendar week in the host time zone. The notification state and the approved script copy are stored in `/var/lib/lxc-app-updates`.

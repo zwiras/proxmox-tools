@@ -14,9 +14,12 @@ case "${1:-}" in
             printf '%s\n' 'Could not detect a Proxmox VE environment.' >&2
             exit 1
         fi
-        install -m 0755 lxc-app-updates.py /usr/local/sbin/lxc-app-updates
+        install -d /usr/local/lib/lxc-app-updates/lxc_checks
+        install -m 0644 lxc_checks/*.py /usr/local/lib/lxc-app-updates/lxc_checks/
+        install -m 0755 lxc-app-updates.py /usr/local/lib/lxc-app-updates/lxc-app-updates.py
         mkdir -p /etc/pve/notification-templates/default
         cp lxc-app-updates-subject.txt.hbs lxc-app-updates-body.txt.hbs /etc/pve/notification-templates/default/
+        ln -sfnT /usr/local/lib/lxc-app-updates/lxc-app-updates.py /usr/local/sbin/lxc-app-updates
         printf '%s\n' 'Installed the script. Follow the README to test your enabled Proxmox notification targets.'
         ;;
     --enable-cron)

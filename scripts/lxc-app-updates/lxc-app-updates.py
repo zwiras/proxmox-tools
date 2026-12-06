@@ -5,16 +5,21 @@ import argparse
 from base64 import b64encode
 from contextlib import contextmanager
 from datetime import date
+from functools import lru_cache, partial
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import time
+from time import monotonic, time
 from urllib.request import Request, urlopen
+
+from lxc_checks import CHECKS
+from lxc_checks.common import Result, version_key
 
 
 EVENT = "lxc-app-updates"
@@ -26,6 +31,10 @@ REPOSITORY = "community-scripts/ProxmoxVE"
 UPSTREAM_PATH = "tools/pve/update-apps.sh"
 COMMITS_URL = f"https://api.github.com/repos/{REPOSITORY}/commits?sha=main&path={UPSTREAM_PATH}&per_page=1"
 REPORT_PART_LIMIT = 1600
+UPSTREAM_SCAN_TIMEOUT = 25 * 60
+# Leave time to send the report and log errors before cron's 30-minute cap.
+SCAN_TIMEOUT = 27 * 60
+DAILY_RUN_TIMEOUT = 29 * 60 + 50
 INVENTORY_CHECKS = {
     '''containers=$(pct list | tail -n +2 | awk '{print $0 " " $4}')''':
         '''inventory=$(pct list) || { echo "[ERROR] Failed to list LXC containers" >&2; exit 1; }
@@ -38,7 +47,6 @@ containers=$(printf '%s\\n' "$inventory" | tail -n +2 | awk '{print $0 " " $4}')
       if [[ "$state" == "status: running" ]]; then''',
 }
 SHA = re.compile(r"[a-f0-9]{40}")
-VERSION = re.compile(r"(?:release/)?[vV]?(\d{1,12}(?:\.\d{1,12}){1,3})(?:\+[A-Za-z0-9.-]{1,60})?", re.ASCII)
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 UPSTREAM_BANNER = re.compile(
     r"^[ \t]*__[ \t]+_[ \t]+________[ \t]+__[ \t]+__[ \t]+__[ \t]+__[ \t]*\n"
@@ -50,15 +58,34 @@ UPDATE = re.compile(
     r"\[DRY-RUN\] Container (\d+) \(([A-Za-z0-9._-]+)\): update available "
     r"([^\s]{1,120}) → ([^\s]{1,120})"
 )
-PERL_NOTIFY = """
+SKIPPED_RELEASE_CHECK = re.compile(
+    r"\[DRY-RUN\] Container (\d+) \(([A-Za-z0-9._-]+)\): no check_for_gh_release found.*"
+)
+PERL_NOTIFY = r"""
 use strict;
 use warnings;
 use JSON qw(decode_json);
 local $/;
-my $data = decode_json(<STDIN>);
-PVE::Notify::info('lxc-app-updates', $data, {
-    type => 'lxc-app-updates', hostname => $data->{hostname},
-});
+my $report = decode_json(<STDIN>);
+my $hostname = $report->{hostname};
+my $messages = $report->{messages};
+my $failed = 0;
+for my $index (0 .. $#$messages) {
+    my $submitted = eval {
+        PVE::Notify::info('lxc-app-updates', {hostname => $hostname, message => $messages->[$index]}, {
+            type => 'lxc-app-updates', hostname => $hostname,
+        });
+        1;
+    };
+    if (!$submitted) {
+        my $error = "$@";
+        $error =~ s/\s+\z//;
+        my $part = $index + 1;
+        warn "Could not submit notification part $part/" . scalar(@$messages) . ": $error\n";
+        $failed = 1;
+    }
+}
+exit $failed;
 """
 
 
@@ -154,21 +181,77 @@ def upstream_updates():
     return [("upstream/update-apps.sh", revision, message)]
 
 
-def version_key(value):
-    match = VERSION.fullmatch(value)
-    if not match:
-        raise ValueError("expected a version number such as 1.2.3")
-    parts = tuple(map(int, match[1].split(".")))
-    return parts + (0,) * (4 - len(parts))
+@lru_cache(maxsize=None)
+def latest_release(repository):
+    url = f"https://api.github.com/repos/{repository}/releases/latest"
+    return json.loads(fetch(url, "application/vnd.github+json"))["tag_name"]
 
 
-def format_scan_report(output, scan_error=None):
+def completed_scan_lines(output, scan_error):
+    lines = output.splitlines()
+    return lines[:-1] if scan_error and not output.endswith("\n") else lines
+
+
+class ScanDeadlineExceeded(Exception):
+    """The daily scan must stop so its report can be sent."""
+
+
+def raise_scan_deadline(_signal, _frame):
+    raise ScanDeadlineExceeded
+
+
+@contextmanager
+def extension_time_limit(deadline):
+    previous_handler = signal.signal(signal.SIGALRM, raise_scan_deadline)
+    try:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ScanDeadlineExceeded
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
+def check_skipped_applications(output, scan_error, deadline):
+    pending = {}
+    for line in completed_scan_lines(output, scan_error):
+        match = SKIPPED_RELEASE_CHECK.fullmatch(line.strip())
+        if match and match[2] in CHECKS:
+            vmid, app = match.groups()
+            pending[vmid, app] = CHECKS[app]
+    if not pending:
+        return {}
+
+    results = {}
+    completed = set()
+    try:
+        with extension_time_limit(deadline):
+            for (vmid, app), check in pending.items():
+                execute = partial(command, "pct", "exec", vmid, "--", "env", "LC_ALL=C")
+                key = vmid, app
+                results[key] = []
+                results[key].extend(check(execute, latest_release))
+                completed.add(key)
+    except ScanDeadlineExceeded:
+        status = "error"
+        for key in pending:
+            if key not in completed:
+                results.setdefault(key, []).append(
+                    Result("Application check", status, "not completed before the daily scan deadline")
+                )
+                status = "skipped"
+    return results
+
+
+def format_scan_report(output, scan_error=None, *, extra_checks=None):
     available = 0
     errors = [scan_error] if scan_error else []
     skipped = 0
     lines = output.splitlines()
-    completed_lines = lines[:-1] if scan_error and not output.endswith("\n") else lines
-    for index, raw_line in enumerate(completed_lines):
+    extra_checks = extra_checks or {}
+    for index, raw_line in enumerate(completed_scan_lines(output, scan_error)):
         line = raw_line.strip()
         match = UPDATE.fullmatch(line)
         if match:
@@ -185,18 +268,36 @@ def format_scan_report(output, scan_error=None):
                 errors.append(f"LXC {vmid} {app}: {error} ({current} → {latest})")
         elif line.startswith("[ERROR]"):
             errors.append(line)
-        elif line.startswith("[DRY-RUN]") and "no check_for_gh_release found" in line:
-            skipped += 1
+        elif skipped_check := SKIPPED_RELEASE_CHECK.fullmatch(line):
+            vmid, app = skipped_check.groups()
+            results = extra_checks.get((vmid, app))
+            if not results:
+                skipped += 1
+                continue
+            replacement = []
+            for result in results:
+                prefix = "[ERROR]" if result.status == "error" else "[CHECK]"
+                detail = f"{prefix} Container {vmid} ({app}) / {result.component}: {result.detail}"
+                if result.status == "update":
+                    detail = f"{prefix} Container {vmid} ({app}) / {result.component}: update available {result.detail}"
+                    available += 1
+                elif result.status == "error":
+                    errors.append(detail)
+                elif result.status == "skipped":
+                    skipped += 1
+                replacement.append(detail)
+            lines[index] = "\n".join(replacement)
         elif line.startswith("[DRY-RUN]") and "): up to date (" not in line:
             errors.append(line)
     summary = f"Available updates: {available}. Skipped: {skipped}. Errors: {len(errors)}."
-    reported_lines = {line.strip() for line in lines}
+    body = "\n".join(lines).rstrip()
+    reported_lines = {line.strip() for line in body.splitlines()}
     details = [error for error in errors if error not in reported_lines]
-    report = "\n".join(part for part in ("\n".join(lines).rstrip(), summary, *details) if part)
+    report = "\n".join(part for part in (body, summary, *details) if part)
     return report, errors
 
 
-def scan():
+def scan(deadline):
     approved = read_json(APPROVED, {})
     if not approved:
         raise ValueError("An approved revision is required. Run --check-upstream and review the reported commit")
@@ -209,10 +310,13 @@ def scan():
         script.write_text(require_inventory_success(approved["script"]), encoding="utf-8")
         env["LXC_APP_CHECK_TMPDIR"] = directory
         try:
+            timeout = min(UPSTREAM_SCAN_TIMEOUT, deadline - monotonic())
+            if timeout <= 0:
+                return format_scan_report("", "Daily scan deadline reached before the upstream check")
             result = subprocess.run(
                 ["/bin/bash", str(script)], env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                timeout=25 * 60, check=False,
+                timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired as error:
             output = (error.output or b"").decode("utf-8", errors="replace")
@@ -230,17 +334,18 @@ def scan():
         scan_error = f"update-apps.sh did not complete its check (exit status {status})"
     else:
         scan_error = None
-    return format_scan_report(output, scan_error)
+    extra_checks = check_skipped_applications(output, scan_error, deadline)
+    return format_scan_report(output, scan_error, extra_checks=extra_checks)
 
 
-def sync_notification_targets():
+def sync_notification_targets(execute=command):
     path = f"{NOTIFICATIONS_PATH}/matchers"
     matcher_path = f"{path}/{EVENT}"
     field = f"exact:type={EVENT}"
     for attempt in range(2):
-        targets = json.loads(command("pvesh", "get", f"{NOTIFICATIONS_PATH}/targets", "--output-format", "json"))
+        targets = json.loads(execute("pvesh", "get", f"{NOTIFICATIONS_PATH}/targets", "--output-format", "json"))
         enabled = sorted({target["name"] for target in targets if target.get("disable") in (None, False, "0")})
-        matchers = json.loads(command("pvesh", "get", path, "--output-format", "json"))
+        matchers = json.loads(execute("pvesh", "get", path, "--output-format", "json"))
         matcher = next((item for item in matchers if item["name"] == EVENT), None)
         target_options = [option for name in enabled for option in ("--target", name)]
 
@@ -260,7 +365,7 @@ def sync_notification_targets():
             update = ("set", matcher_path, "--match-field", field, "--disable", "0", *target_options, *delete_options)
 
         try:
-            command("pvesh", *update)
+            execute("pvesh", *update)
         except subprocess.CalledProcessError:
             if attempt == 1:
                 raise
@@ -269,13 +374,17 @@ def sync_notification_targets():
             return enabled
 
 
-def notify(message):
-    targets = sync_notification_targets()
+def submit_notifications(messages, execute, *, timeout):
+    targets = sync_notification_targets(execute)
     if not targets:
         raise ValueError("No enabled Proxmox notification targets are configured")
-    payload = json.dumps({"hostname": NODE, "message": message})
-    command("perl", "-MPVE::Notify", "-e", PERL_NOTIFY, input_text=payload, timeout=90)
+    payload = json.dumps({"hostname": NODE, "messages": messages})
+    execute("perl", "-MPVE::Notify", "-e", PERL_NOTIFY, input_text=payload, timeout=timeout)
     print(f"Proxmox notification targets: {', '.join(targets)}")
+
+
+def notify(message):
+    submit_notifications([message], command, timeout=90)
 
 
 def format_discord_webhook(target):
@@ -290,7 +399,7 @@ def format_discord_webhook(target):
     print(f"Updated the Discord webhook body for {target}")
 
 
-def send_report(report):
+def send_report(report, deadline):
     report = "\n".join(
         line for line in UPSTREAM_BANNER.sub("", report).splitlines()
         if not line.lstrip().startswith("[INFO]")
@@ -304,10 +413,19 @@ def send_report(report):
             end = prefix.rfind("\n") + 1 or end
         parts.append(report[:end])
         report = report[end:]
-    for index, part in enumerate(parts, start=1):
-        if len(parts) > 1:
-            part = f"LXC report ({index}/{len(parts)})\n{part}"
-        notify(part)
+    if not parts:
+        return
+    if len(parts) > 1:
+        parts = [f"LXC report ({index}/{len(parts)})\n{part}" for index, part in enumerate(parts, start=1)]
+
+    def run_before_deadline(*args, input_text=None, timeout=20):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ValueError("Daily notification deadline reached before the report could be submitted")
+        limit = remaining if timeout is None else min(timeout, remaining)
+        return command(*args, input_text=input_text, timeout=limit)
+
+    submit_notifications(parts, run_before_deadline, timeout=None)
 
 
 @contextmanager
@@ -371,11 +489,12 @@ def main():
         with locked_state() as state:
             send_upstream_updates(upstream_updates(), state)
     else:
+        started = monotonic()
         with locked_state() as state:
-            report, errors = scan()
+            report, errors = scan(started + SCAN_TIMEOUT)
             print(report)
             if args.notify:
-                send_report(report)
+                send_report(report, started + DAILY_RUN_TIMEOUT)
         if errors:
             sys.exit(2)
 
@@ -386,6 +505,14 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as error:
         print(f"Command {error.cmd[0]} failed: {error.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        print(f"Command {error.cmd[0]} timed out after {error.timeout:g} seconds", file=sys.stderr)
+        details = error.stderr or ""
+        if isinstance(details, bytes):
+            details = details.decode("utf-8", errors="replace")
+        if details.strip():
+            print(details.rstrip(), file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
