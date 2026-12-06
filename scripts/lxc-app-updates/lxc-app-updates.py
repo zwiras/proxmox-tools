@@ -2,6 +2,7 @@
 """Read installed LXC application versions and submit Proxmox notifications."""
 
 import argparse
+from base64 import b64encode
 from contextlib import contextmanager
 from datetime import date
 import json
@@ -271,6 +272,18 @@ def notify(message):
     print(f"Proxmox notification targets: {', '.join(targets)}")
 
 
+def format_discord_webhook(target):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", target):
+        raise ValueError("Provide a valid Proxmox webhook target name")
+    template = {
+        "content": "{{ escape title }}\n```\n{{ escape message }}\n```",
+        "allowed_mentions": {"parse": []},
+    }
+    body = b64encode(json.dumps(template, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    command("pvesh", "set", f"{NOTIFICATIONS_PATH}/endpoints/webhook/{target}", "--body", body)
+    print(f"Updated the Discord webhook body for {target}")
+
+
 def send_report(report):
     parts = []
     while report:
@@ -332,12 +345,15 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--notify", action="store_true", help="check for updates and send the full report through Proxmox")
     modes.add_argument("--test-notification", action="store_true", help="send a test notification using the alert event type")
+    modes.add_argument("--format-discord-webhook", metavar="TARGET", help="set the Discord message body on a Proxmox webhook target")
     modes.add_argument("--check-upstream", action="store_true", help="report a new update-apps.sh revision for review")
     modes.add_argument("--approve-upstream", metavar="SHA", help="approve a reviewed commit of update-apps.sh")
     args = parser.parse_args()
     if args.test_notification:
         notify(f"LXC application update notification test | {NODE}")
         print("Submitted the test notification to Proxmox. Check the listed destinations.")
+    elif args.format_discord_webhook is not None:
+        format_discord_webhook(args.format_discord_webhook)
     elif args.approve_upstream is not None:
         with locked_state():
             approve_upstream(args.approve_upstream)

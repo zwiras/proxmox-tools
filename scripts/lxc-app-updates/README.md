@@ -32,10 +32,13 @@ The script reads all enabled targets from `Datacenter → Notifications → Noti
 /usr/local/sbin/lxc-app-updates --test-notification
 ```
 
-If the message does not arrive at a destination, use the `Test` button next to that target in the Proxmox UI. If the target's test works, check the `lxc-app-updates` matcher, both templates, and the Proxmox system journal. For a Discord webhook that shows only the title, set its `Content-Type` header to `application/json` and use a body that includes the rendered message.
+If the message does not arrive at a destination, use the `Test` button next to that target in the Proxmox UI. If the target's test works, check the `lxc-app-updates` matcher, both templates, and the Proxmox system journal.
 
-```json
-{"content":"{{ escape title }}\n```\n{{ escape message }}\n```","allowed_mentions":{"parse":[]}}
+If a Discord webhook shows only the title, run this once with the name of your Proxmox webhook target. The target needs a `Content-Type: application/json` header. The command updates the body template for all notifications sent through that target.
+
+```bash
+/usr/local/sbin/lxc-app-updates --format-discord-webhook YOUR_DISCORD_TARGET
+/usr/local/sbin/lxc-app-updates --test-notification
 ```
 
 ## 3. Approve the first revision and enable cron
