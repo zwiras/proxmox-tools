@@ -40,6 +40,12 @@ containers=$(printf '%s\\n' "$inventory" | tail -n +2 | awk '{print $0 " " $4}')
 SHA = re.compile(r"[a-f0-9]{40}")
 VERSION = re.compile(r"(?:release/)?[vV]?(\d{1,12}(?:\.\d{1,12}){1,3})(?:\+[A-Za-z0-9.-]{1,60})?", re.ASCII)
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+UPSTREAM_BANNER = re.compile(
+    r"^[ \t]*__[ \t]+_[ \t]+________[ \t]+__[ \t]+__[ \t]+__[ \t]+__[ \t]*\n"
+    r"(?:[ \t/\\_|.,`]+\n){4}"
+    r"[ \t]*/_/[ \t]*(?:\n|$)",
+    re.MULTILINE,
+)
 UPDATE = re.compile(
     r"\[DRY-RUN\] Container (\d+) \(([A-Za-z0-9._-]+)\): update available "
     r"([^\s]{1,120}) → ([^\s]{1,120})"
@@ -285,6 +291,10 @@ def format_discord_webhook(target):
 
 
 def send_report(report):
+    report = "\n".join(
+        line for line in UPSTREAM_BANNER.sub("", report).splitlines()
+        if not line.lstrip().startswith("[INFO]")
+    )
     parts = []
     while report:
         # Leave space for the title and code fences in Discord webhook bodies.

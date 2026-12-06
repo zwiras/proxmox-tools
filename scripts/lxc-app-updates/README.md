@@ -65,6 +65,6 @@ cat /etc/cron.d/lxc-app-updates
 journalctl -t lxc-app-updates -n 50 --no-pager
 ```
 
-The daily notification contains the same report as the terminal, including available updates, up-to-date containers, skipped checks, and errors. Reports are sent even when no updates are available. Long reports are split into numbered messages. If the scan fails or times out after starting, the report includes the results it collected and the script exits with status `2`. The summary compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`.
+The daily notification includes available updates, up-to-date containers, skipped checks, errors, and totals. The upstream banner and `[INFO]` lines appear only in terminal output and logs. Reports are sent even when no updates are available. Long reports are split into numbered messages. If the scan fails or times out after starting, the report includes the results it collected and the script exits with status `2`. The summary compares supported versions numerically, including `v1.2.3`, `1.2.3.4`, and `release/1.2.3`.
 
 Proxmox accepts notification requests without confirming delivery to each destination. The script reminds you about unapproved upstream revisions once per calendar week in the host time zone. The notification state and the approved script copy are stored in `/var/lib/lxc-app-updates`.
