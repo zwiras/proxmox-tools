@@ -35,14 +35,22 @@ UPSTREAM_SCAN_TIMEOUT = 25 * 60
 # Leave time to send the report and log errors before cron's 30-minute cap.
 SCAN_TIMEOUT = 27 * 60
 DAILY_RUN_TIMEOUT = 29 * 60 + 50
+LXC_TAG_PARSE = "awk '/^tags:/ {print $2}'"
+LXC_TAG_MATCH = r'''tr ';' '\n' | grep -qxE "${TAGS}"'''
+LXC_CONFIG_CHECK = (
+    '  config=$(pct config "$container_id") || '
+    '{ echo "[ERROR] Could not read LXC $container_id configuration" >&2; continue; }'
+)
 INVENTORY_CHECKS = {
-    '''containers=$(pct list | tail -n +2 | awk '{print $0 " " $4}')''':
+    ('''containers=$(pct list | tail -n +2 | awk '{print $0 " " $4}')''',):
         '''inventory=$(pct list) || { echo "[ERROR] Failed to list LXC containers" >&2; exit 1; }
 containers=$(printf '%s\\n' "$inventory" | tail -n +2 | awk '{print $0 " " $4}')''',
-    '  if pct config "$container_id" | grep -qE "[^-][; ](${TAGS}).*"; then':
-        '''  config=$(pct config "$container_id") || { echo "[ERROR] Could not read LXC $container_id configuration" >&2; continue; }
-  if grep -qE "[^-][; ](${TAGS}).*" <<<"$config"; then''',
-    '      if pct status "$cid" 2>/dev/null | grep -q "running"; then':
+    (
+        f'  if pct config "$container_id" | {LXC_TAG_PARSE} | {LXC_TAG_MATCH}; then',
+        '  if pct config "$container_id" | grep -qE "[^-][; ](${TAGS}).*"; then',
+        LXC_CONFIG_CHECK + '\n  if grep -qE "[^-][; ](${TAGS}).*" <<<"$config"; then',
+    ): LXC_CONFIG_CHECK + f'\n  if {LXC_TAG_PARSE} <<<"$config" | {LXC_TAG_MATCH}; then',
+    ('      if pct status "$cid" 2>/dev/null | grep -q "running"; then',):
         '''      state=$(pct status "$cid") || { echo "[ERROR] Could not read LXC $cid status" >&2; continue; }
       if [[ "$state" == "status: running" ]]; then''',
 }
@@ -98,13 +106,15 @@ def command(*args, input_text=None, timeout=20):
 
 
 def require_inventory_success(script):
-    lines = script.splitlines()
-    for original, replacement in INVENTORY_CHECKS.items():
-        if lines.count(original) == 1:
-            lines[lines.index(original)] = replacement
-        elif original in lines or script.count(replacement) != 1:
-            raise ValueError(f"Could not verify an LXC inventory command in update-apps.sh: {original.strip()}")
-    return "\n".join(lines) + "\n"
+    # Surround each match with newlines so only complete command blocks match.
+    script = "\n" + "\n".join(script.splitlines()) + "\n"
+    for originals, replacement in INVENTORY_CHECKS.items():
+        candidates = [f"\n{block}\n" for block in (*originals, replacement)]
+        matches = [block for block in candidates if block in script]
+        if len(matches) != 1 or script.find(matches[0], script.index(matches[0]) + 1) != -1:
+            raise ValueError(f"Could not verify an LXC inventory command in update-apps.sh: {originals[0].strip()}")
+        script = script.replace(matches[0], candidates[-1], 1)
+    return script[1:]
 
 
 def prepare_upstream(script):
@@ -124,9 +134,16 @@ def prepare_upstream(script):
     }
     lines = script.splitlines()
     for original, replacement in guards.items():
-        if lines.count(original) != 1:
+        if original == '  repair_update_url "$container"':
+            matches = [
+                index for index, line in enumerate(lines)
+                if line.lstrip(" \t") == original.lstrip(" \t")
+            ]
+        else:
+            matches = [index for index, line in enumerate(lines) if line == original]
+        if len(matches) != 1:
             raise ValueError(f"The layout of update-apps.sh changed. Review this line: {original.strip()}")
-        lines[lines.index(original)] = replacement
+        lines[matches[0]] = replacement
     boundary = '  #4) Update service, using the update command'
     if lines.count(boundary) != 1:
         raise ValueError("Could not find the start of the update section in update-apps.sh")
